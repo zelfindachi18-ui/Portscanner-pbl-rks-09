@@ -1,0 +1,296 @@
+import tkinter as tk
+import socket
+import threading
+import queue
+import subprocess
+import re
+import os
+from datetime import datetime
+
+# --- GLOBAL SCAN STATE ---
+scanning = False
+result_queue = None
+open_ports = []
+scan_log_path = ""
+ip_target = ""
+
+# Function to ping a domain and get IP
+def ping_domain():
+    domain = domain_entry.get().strip()
+    if not domain:
+        suggestion_label.config(text="Enter a domain to ping.", fg="red")
+        return
+    try:
+        result = subprocess.run(['ping', '-c', '1', domain], capture_output=True, text=True, timeout=5)
+        if result.returncode == 0:
+            ip_match = re.search(r'(\d+\.\d+\.\d+\.\d+)', result.stdout)
+            if ip_match:
+                ip = ip_match.group(1)
+                ip_entry.delete(0, tk.END)
+                ip_entry.insert(0, ip)
+                suggestion_label.config(text=f"IP for {domain}: {ip}", fg="green")
+            else:
+                suggestion_label.config(text="Could not extract IP from ping.", fg="red")
+        else:
+            suggestion_label.config(text="Ping failed. Check domain.", fg="red")
+    except Exception as e:
+        suggestion_label.config(text=f"Ping error: {str(e)}", fg="red")
+
+# Save open port immediately to file (thread-safe)
+def log_open_port(port):
+    global scan_log_path
+    try:
+        with open(os.path.join(scan_log_path, "open_ports.txt"), "a") as f:
+            f.write(f"{port}\n")
+    except Exception:
+        pass
+
+# Thread-safe GUI update
+def update_gui():
+    global scanning
+    if not scanning:
+        return
+    try:
+        while True:
+            port = result_queue.get_nowait()
+            open_ports.append(port)
+            tag = "blue" if theme_var.get() == "blue" else "red"
+            port_list.insert(tk.END, f"Port {port} is OPEN\n", tag)
+            port_list.see(tk.END)  # Auto-scroll
+            log_open_port(port)
+    except queue.Empty:
+        pass
+    root.after(50, update_gui)
+
+def finalize_scan():
+    global scanning, ip_target
+    scanning = False
+    suggestion_text.delete(1.0, tk.END)
+    
+    # Generate report
+    report_path = os.path.join(scan_log_path, "report.txt")
+    with open(report_path, "w") as f:
+        f.write(f"Port Scan Report\n")
+        f.write(f"Target IP: {ip_target}\n")
+        f.write(f"Scan Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+        f.write(f"Open Ports Found: {len(open_ports)}\n")
+        f.write("-" * 40 + "\n")
+        if open_ports:
+            for port in sorted(open_ports):
+                text, color = check_vulnerability(port, True)
+                f.write(f"Port {port}: {text}\n")
+                suggestion_text.insert(tk.END, f"Port {port}: {text}\n\n", color)
+        else:
+            f.write("No open ports found.\n")
+            suggestion_text.insert(tk.END, "No open ports found.", "green")
+    
+    suggestion_label.config(text=f"Scan complete. Results saved to: {scan_log_path}", fg="green")
+
+def check_vulnerability(port, is_open=True):
+    if not is_open:
+        return "Closed.", "gray"
+    vulns = {
+        21: ("Use FTPS instead of plain FTP.", "red"),
+        22: ("Use strong SSH keys, disable root login.", "yellow"),
+        23: ("Telnet is insecure, use SSH.", "red"),
+        25: ("Secure SMTP with STARTTLS, check relays.", "orange"),
+        80: ("Ensure HTTP service is secured (XSS, SQLi, CSRF).", "red"),
+        443: ("Ensure SSL/TLS is secure, avoid weak ciphers.", "orange"),
+        3306: ("Ensure MySQL has strong auth, use firewall.", "orange"),
+        3389: ("Use strong RDP passwords, consider VPN.", "yellow"),
+        8080: ("Patch web apps, monitor for RCE.", "red"),
+    }
+    return vulns.get(port, ("Ensure proper security configs.", "green"))
+
+def scan_worker(start, end, ip, timeout, q):
+    for port in range(start, end + 1):
+        if not scanning:
+            return
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(timeout)
+            result = s.connect_ex((ip, port))
+            if result == 0:
+                q.put(port)
+            s.close()
+        except:
+            pass
+
+def scan_ports():
+    global result_queue, open_ports, scanning, scan_log_path, ip_target
+    ip = ip_entry.get().strip()
+    if not ip:
+        suggestion_label.config(text="Enter an IP address.", fg="red")
+        return
+    try:
+        socket.inet_aton(ip)
+    except socket.error:
+        suggestion_label.config(text="Invalid IP address.", fg="red")
+        return
+
+    try:
+        start_port = int(start_entry.get())
+        end_port = int(end_entry.get())
+        num_threads = int(thread_entry.get())
+        timeout = float(timeout_entry.get())
+        if not (1 <= start_port <= 65535) or not (1 <= end_port <= 65535) or start_port > end_port:
+            suggestion_label.config(text="Port range must be 1–65535.", fg="red")
+            return
+        if not (1 <= num_threads <= 500):
+            suggestion_label.config(text="Threads must be 1–500.", fg="red")
+            return
+        if not (0.01 <= timeout <= 5):
+            suggestion_label.config(text="Timeout must be 0.01–5 seconds.", fg="red")
+            return
+    except ValueError:
+        suggestion_label.config(text="Enter valid numbers.", fg="red")
+        return
+
+    # Reset UI
+    port_list.delete(1.0, tk.END)  # Text widget uses 1.0, not 0
+    suggestion_text.delete(1.0, tk.END)
+    open_ports = []
+    result_queue = queue.Queue()
+    scanning = True
+    ip_target = ip
+
+    safe_ip = ip.replace(":", "_").replace("/", "_")
+    scan_log_path = os.path.join("scan_results", safe_ip)
+    os.makedirs(scan_log_path, exist_ok=True)
+    open(os.path.join(scan_log_path, "open_ports.txt"), "w").close()
+
+    suggestion_label.config(text=f"Scanning {ip} ({start_port}-{end_port})... Only OPEN ports shown.", fg="cyan")
+
+    total_ports = end_port - start_port + 1
+    ports_per_thread = max(1, total_ports // num_threads)
+
+    threads = []
+    for i in range(num_threads):
+        thread_start = start_port + i * ports_per_thread
+        thread_end = end_port if i == num_threads - 1 else thread_start + ports_per_thread - 1
+        if thread_start > end_port:
+            break
+        t = threading.Thread(target=scan_worker, args=(thread_start, thread_end, ip, timeout, result_queue), daemon=True)
+        threads.append(t)
+        t.start()
+
+    # Start GUI updater
+    root.after(50, update_gui)
+
+    # Wait for all threads to finish
+    def wait_for_threads():
+        for t in threads:
+            t.join()
+        root.after(0, finalize_scan)
+
+    threading.Thread(target=wait_for_threads, daemon=True).start()
+
+def apply_theme():
+    is_blue = (theme_var.get() == "blue")
+    bg = "black"
+    fg = "cyan" if is_blue else "red"
+    btn_bg = "blue" if is_blue else "red"
+
+    root.config(bg=bg)
+    for frame in [theme_frame, domain_frame, range_frame, speed_frame]:
+        frame.config(bg=bg)
+    for label in [domain_label, ip_label, start_label, end_label, thread_label, timeout_label, suggestion_label]:
+        label.config(bg=bg, fg=fg)
+    for entry in [domain_entry, ip_entry, start_entry, end_entry, thread_entry, timeout_entry]:
+        entry.config(bg="gray20", fg="white", insertbackground=fg)
+    ping_button.config(bg=btn_bg, fg="white")
+    scan_button.config(bg=btn_bg, fg="white")
+    port_list.config(bg="gray10", fg=fg, insertbackground=fg)
+    suggestion_text.config(bg="gray10", fg="white", insertbackground=fg)
+    blue_radio.config(bg=bg, fg="cyan", selectcolor=bg)
+    red_radio.config(bg=bg, fg="red", selectcolor=bg)
+
+    # Update tag colors dynamically
+    port_list.tag_configure("blue", foreground="cyan")
+    port_list.tag_configure("red", foreground="red")
+    port_list.tag_configure("yellow", foreground="yellow")
+    port_list.tag_configure("orange", foreground="orange")
+    port_list.tag_configure("green", foreground="green")
+
+# === GUI ===
+root = tk.Tk()
+root.title("Project Cyber Port Scanner 09")
+root.geometry("1000x800")
+root.configure(bg="blue")
+
+theme_var = tk.StringVar(value="blue")
+theme_frame = tk.Frame(root, bg="white")
+theme_frame.pack(pady=5)
+blue_radio = tk.Radiobutton(theme_frame, text="Blue Version", variable=theme_var, value="blue", command=apply_theme, bg="black", fg="cyan", selectcolor="black")
+red_radio = tk.Radiobutton(theme_frame, text="Red Version", variable=theme_var, value="red", command=apply_theme, bg="black", fg="red", selectcolor="black")
+blue_radio.pack(side=tk.LEFT)
+red_radio.pack(side=tk.LEFT)
+
+domain_frame = tk.Frame(root, bg="black")
+domain_frame.pack(pady=5)
+domain_label = tk.Label(domain_frame, text="Domain (e.g., polibatam.ac.id):", bg="black", fg="cyan")
+domain_label.pack(side=tk.LEFT)
+domain_entry = tk.Entry(domain_frame, width=25, bg="gray20", fg="white", insertbackground="cyan")
+domain_entry.pack(side=tk.LEFT, padx=5)
+ping_button = tk.Button(domain_frame, text="Ping & Get IP", command=ping_domain, bg="blue", fg="white")
+ping_button.pack(side=tk.LEFT, padx=5)
+
+ip_label = tk.Label(root, text="IP Address:", bg="black", fg="cyan")
+ip_label.pack(pady=(10, 0))
+ip_entry = tk.Entry(root, width=30, bg="gray20", fg="white", insertbackground="cyan")
+ip_entry.pack()
+
+range_frame = tk.Frame(root, bg="black")
+range_frame.pack(pady=5)
+start_label = tk.Label(range_frame, text="Start Port:", bg="black", fg="cyan")
+start_label.pack(side=tk.LEFT)
+start_entry = tk.Entry(range_frame, width=10, bg="gray20", fg="white", insertbackground="cyan")
+start_entry.pack(side=tk.LEFT, padx=5)
+start_entry.insert(0, "1")
+end_label = tk.Label(range_frame, text="End Port:", bg="black", fg="cyan")
+end_label.pack(side=tk.LEFT)
+end_entry = tk.Entry(range_frame, width=10, bg="gray20", fg="white", insertbackground="cyan")
+end_entry.pack(side=tk.LEFT, padx=5)
+end_entry.insert(0, "1024")
+
+speed_frame = tk.Frame(root, bg="black")
+speed_frame.pack(pady=5)
+thread_label = tk.Label(speed_frame, text="Threads (1-500):", bg="black", fg="cyan")
+thread_label.pack(side=tk.LEFT)
+thread_entry = tk.Entry(speed_frame, width=10, bg="gray20", fg="white", insertbackground="cyan")
+thread_entry.pack(side=tk.LEFT, padx=5)
+thread_entry.insert(0, "100")
+timeout_label = tk.Label(speed_frame, text="Timeout (0.01-5s):", bg="black", fg="cyan")
+timeout_label.pack(side=tk.LEFT)
+timeout_entry = tk.Entry(speed_frame, width=10, bg="gray20", fg="white", insertbackground="cyan")
+timeout_entry.pack(side=tk.LEFT, padx=5)
+timeout_entry.insert(0, "0.1")
+
+scan_button = tk.Button(root, text="▶ SCAN PORTS (FAST)", command=scan_ports, bg="blue", fg="white", font=("Arial", 10, "bold"))
+scan_button.pack(pady=10)
+
+# ✅ REPLACED Listbox with Text for color support
+port_list = tk.Text(root, height=12, bg="gray10", fg="cyan", font=("Courier", 10), wrap=tk.NONE)
+port_list.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+port_list.tag_configure("blue", foreground="cyan")
+port_list.tag_configure("red", foreground="red")
+port_list.tag_configure("yellow", foreground="yellow")
+port_list.tag_configure("orange", foreground="orange")
+port_list.tag_configure("green", foreground="green")
+
+suggestion_text = tk.Text(root, height=10, wrap=tk.WORD, bg="gray10", fg="white", font=("Arial", 11))
+suggestion_text.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+suggestion_text.tag_configure("red", foreground="red")
+suggestion_text.tag_configure("orange", foreground="orange")
+suggestion_text.tag_configure("yellow", foreground="yellow")
+suggestion_text.tag_configure("green", foreground="green")
+
+suggestion_label = tk.Label(root, text="Results auto-saved to 'scan_results/[IP]/'", bg="black", fg="cyan", wraplength=900)
+suggestion_label.pack(pady=5)
+
+
+print("Menjalankan  GUI Scanning...") 
+apply_theme()
+print("Menjalankan mainloop...")  
+root.mainloop()
+print("GUI Scanning ditutup...")
